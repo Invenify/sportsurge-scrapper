@@ -158,6 +158,23 @@ Then open `http://localhost:8000/test.html`, turn the extension on for `localhos
 
 ---
 
+## 7. Prebuilt Builds (GitHub Actions)
+
+[.github/workflows/build-android-tv-macos.yml](.github/workflows/build-android-tv-macos.yml) builds the Android TV APK and the macOS app on every push/PR touching `android/` or `ios/`, on manual dispatch, and on `v*` tags.
+
+| Artifact | Contents |
+|----------|----------|
+| `sportsurge-browser-android-tv-apk` | `SportsurgeBrowser-android-tv.apk` — debug-signed universal APK (`LEANBACK_LAUNCHER`, installable with `adb install -r`) |
+| `sportsurge-browser-macos` | `SportsurgeBrowser-macOS-universal.zip`, `.dmg` and `SHA256SUMS.txt` — arm64 + x86_64, ad-hoc signed, **not notarized** |
+
+The macOS app is not notarized (no Apple certificates in CI), so on first launch macOS may report the app as damaged. Right-click **Open**, or run:
+```bash
+xattr -dr com.apple.quarantine "/Applications/Sportsurge Browser.app"
+```
+Pushing a `v*` tag additionally attaches both artifacts to a **draft** GitHub release for review.
+
+---
+
 ## Disclaimer
 
 This project is for personal use. Respect the terms of service of any site or stream you access.
