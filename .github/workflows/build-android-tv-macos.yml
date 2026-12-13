@@ -1,0 +1,182 @@
+name: Build Android TV APK & macOS app
+
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - "v*"
+    paths:
+      - "android/**"
+      - "ios/**"
+      - ".github/workflows/build-android-tv-macos.yml"
+  pull_request:
+    paths:
+      - "android/**"
+      - "ios/**"
+      - ".github/workflows/build-android-tv-macos.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  android-tv:
+    name: Android TV APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Verify the APK declares Android TV support
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/SportsurgeBrowser-android-tv.apk
+          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)
+          "$AAPT2" dump badging dist/SportsurgeBrowser-android-tv.apk > badging.txt
+          grep -qi "leanback" badging.txt
+          grep -qi "package: name='com.sportsurge.browser'" badging.txt
+
+      - name: Add build summary
+        run: |
+          {
+            echo "### Android TV APK"
+            echo
+            echo "- Package: \`com.sportsurge.browser\`"
+            echo "- Artifact: \`SportsurgeBrowser-android-tv.apk\` (debug-signed, installable)"
+            echo
+            echo '```bash'
+            echo "adb install -r SportsurgeBrowser-android-tv.apk"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: sportsurge-browser-android-tv-apk
+          path: dist/SportsurgeBrowser-android-tv.apk
+          if-no-files-found: error
+
+  macos:
+    name: macOS app
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build macOS app (arm64 + x86_64)
+        working-directory: ios/SportsurgeBrowser
+        run: |
+          xcodebuild \
+            -project SportsurgeBrowser.xcodeproj \
+            -target SportsurgeBrowserMac \
+            -configuration Release \
+            -sdk macosx \
+            SYMROOT="$PWD/build" \
+            CONFIGURATION_BUILD_DIR="$PWD/build/Release" \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Ad-hoc sign and verify the app
+        working-directory: ios/SportsurgeBrowser
+        run: |
+          APP="build/Release/SportsurgeBrowserMac.app"
+          test -d "$APP"
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          BUILT_ARCHS=$(lipo -archs "$APP/Contents/MacOS/SportsurgeBrowserMac")
+          echo "Built architectures: $BUILT_ARCHS"
+          echo "$BUILT_ARCHS" | grep -q arm64
+          echo "$BUILT_ARCHS" | grep -q x86_64
+
+      - name: Package zip and dmg
+        working-directory: ios/SportsurgeBrowser
+        run: |
+          mkdir -p dist stage
+          ditto -c -k --sequesterRsrc --keepParent \
+            "build/Release/SportsurgeBrowserMac.app" \
+            "dist/SportsurgeBrowser-macOS-universal.zip"
+          cp -R "build/Release/SportsurgeBrowserMac.app" stage/
+          ln -s /Applications stage/Applications
+          hdiutil create \
+            -volname "Sportsurge Browser" \
+            -srcfolder stage \
+            -ov -format UDZO \
+            "dist/SportsurgeBrowser-macOS-universal.dmg"
+          shasum -a 256 dist/* | tee dist/SHA256SUMS.txt
+
+      - name: Add build summary
+        run: |
+          {
+            echo "### macOS app"
+            echo
+            echo "- Universal binary (arm64 + x86_64), ad-hoc signed, not notarized"
+            echo "- Artifacts: \`SportsurgeBrowser-macOS-universal.zip\`, \`SportsurgeBrowser-macOS-universal.dmg\`"
+            echo
+            echo 'On first launch, macOS may block the app: right-click **Open**, or run'
+            echo '`xattr -dr com.apple.quarantine "/Applications/Sportsurge Browser.app"`.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sportsurge-browser-macos
+          path: |
+            ios/SportsurgeBrowser/dist/SportsurgeBrowser-macOS-universal.zip
+            ios/SportsurgeBrowser/dist/SportsurgeBrowser-macOS-universal.dmg
+            ios/SportsurgeBrowser/dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - android-tv
+      - macos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create draft release with the builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="$GITHUB_REF_NAME"
+          gh release view "$TAG" >/dev/null 2>&1 ||
+            gh release create "$TAG" --draft --generate-notes --title "$TAG"
+          gh release upload "$TAG" dist/* --clobber
